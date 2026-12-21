@@ -1,13 +1,29 @@
-const FEED_URL = "https://www.blognone.com/node/feed";
+const ORIGIN = "https://www.blognone.com";
+const FEED_URL = `${ORIGIN}/node/feed`;
+const USER_AGENT =
+  "Mozilla/5.0 (compatible; BlognoneWorker/1.0; +https://acit.workers.dev)";
+
+// path ที่แอปอ่าน RSS มักขอ icon จาก host ของ feed
+const ICON_PATHS = new Set([
+  "/favicon.ico",
+  "/favicon.png",
+  "/apple-touch-icon.png",
+  "/apple-touch-icon-precomposed.png",
+]);
+const ICON_TTL = 86400; // 1 วัน
 
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    // เสิร์ฟ favicon ของ Blognone แทนการคืน XML ของ feed
+    if (ICON_PATHS.has(url.pathname)) {
+      return serveIcon(url.pathname);
+    }
+
     try {
       const res = await fetch(FEED_URL, {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (compatible; BlognoneWorker/1.0; +https://acit.workers.dev)",
-        },
+        headers: { "User-Agent": USER_AGENT },
       });
 
       if (!res.ok) {
@@ -56,7 +72,13 @@ export default {
         }
       );
 
-      return new Response(cleaned, {
+      // ใส่ <image> ให้ channel (ถ้ายังไม่มี) ชี้ไปที่ icon บน host ของ Worker เอง
+      const withImage = addChannelImage(
+        cleaned,
+        `${url.origin}/apple-touch-icon.png`
+      );
+
+      return new Response(withImage, {
         headers: {
           "Content-Type": "application/xml; charset=UTF-8",
           "Cache-Control": "public, max-age=300, s-maxage=300",
@@ -74,6 +96,101 @@ export default {
     }
   },
 };
+
+// === Favicon ===
+
+async function serveIcon(path) {
+  // 1) ลอง path เดียวกันบน Blognone ก่อน
+  let icon = await fetchImage(`${ORIGIN}${path}`);
+
+  // 2) ถ้าไม่มี อ่าน <link rel="icon"> จากหน้าแรกของ Blognone
+  if (!icon) {
+    const wantApple = path.startsWith("/apple-touch-icon");
+    for (const href of await discoverIconUrls(wantApple)) {
+      icon = await fetchImage(href);
+      if (icon) break;
+    }
+  }
+
+  // 3) สุดท้ายใช้ /favicon.ico ของ Blognone
+  if (!icon && path !== "/favicon.ico") {
+    icon = await fetchImage(`${ORIGIN}/favicon.ico`);
+  }
+
+  if (!icon) {
+    return new Response("Not found", { status: 404 });
+  }
+
+  return new Response(icon.body, {
+    headers: {
+      "Content-Type": icon.type,
+      "Cache-Control": `public, max-age=${ICON_TTL}, s-maxage=${ICON_TTL}`,
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
+async function fetchImage(href) {
+  try {
+    const res = await fetch(href, {
+      headers: { "User-Agent": USER_AGENT },
+      cf: { cacheEverything: true, cacheTtl: ICON_TTL },
+    });
+    if (!res.ok) return null;
+    const type = (res.headers.get("Content-Type") || "").split(";")[0].trim();
+    if (!type.startsWith("image/")) return null;
+    return { body: await res.arrayBuffer(), type };
+  } catch {
+    return null;
+  }
+}
+
+async function discoverIconUrls(wantApple) {
+  try {
+    const res = await fetch(`${ORIGIN}/`, {
+      headers: { "User-Agent": USER_AGENT },
+      cf: { cacheEverything: true, cacheTtl: ICON_TTL },
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const apple = [];
+    const plain = [];
+    for (const tag of html.match(/<link\b[^>]*>/gi) || []) {
+      const rel = (tag.match(/\brel\s*=\s*["']([^"']+)["']/i) || [])[1];
+      const href = (tag.match(/\bhref\s*=\s*["']([^"']+)["']/i) || [])[1];
+      if (!rel || !href || !/\bicon\b/i.test(rel)) continue;
+      let abs;
+      try {
+        abs = new URL(decodeEntities(href), `${ORIGIN}/`);
+      } catch {
+        continue;
+      }
+      if (abs.protocol !== "https:" && abs.protocol !== "http:") continue;
+      (/apple-touch-icon/i.test(rel) ? apple : plain).push(abs.href);
+    }
+    return wantApple ? [...apple, ...plain] : [...plain, ...apple];
+  } catch {
+    return [];
+  }
+}
+
+// ใส่ <image> ใน <channel> ถ้า feed ต้นทางยังไม่มี
+function addChannelImage(xml, imageUrl) {
+  const firstItem = xml.search(/<item[\s>]/);
+  const head = firstItem === -1 ? xml : xml.slice(0, firstItem);
+  if (/<image[\s>]/.test(head)) return xml;
+
+  const title = (head.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || "Blognone";
+  const link = (head.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || `${ORIGIN}/`;
+  const image =
+    `<image><url>${escapeXml(imageUrl)}</url>` +
+    `<title>${title.trim()}</title><link>${link.trim()}</link></image>\n`;
+
+  if (firstItem !== -1) {
+    return xml.slice(0, firstItem) + image + xml.slice(firstItem);
+  }
+  return xml.replace(/<\/channel>/, `${image}</channel>`);
+}
 
 // === Utility Functions ===
 
