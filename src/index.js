@@ -18,7 +18,7 @@ export default {
 
     // เสิร์ฟ favicon ของ Blognone แทนการคืน XML ของ feed
     if (ICON_PATHS.has(url.pathname)) {
-      return serveIcon(url.pathname);
+      return serveIcon(url.pathname, url.origin, ctx);
     }
 
     try {
@@ -73,10 +73,11 @@ export default {
       );
 
       // ใส่ <image> ให้ channel (ถ้ายังไม่มี) ชี้ไปที่ icon บน host ของ Worker เอง
-      const withImage = addChannelImage(
-        cleaned,
-        `${url.origin}/apple-touch-icon.png`
-      );
+      // ใส่เฉพาะเมื่อหาไอคอนได้จริง เพื่อไม่ชี้ไปที่ 404
+      const icon = await getIcon("apple", url.origin, ctx);
+      const withImage = icon
+        ? addChannelImage(cleaned, `${url.origin}/apple-touch-icon.png`)
+        : cleaned;
 
       return new Response(withImage, {
         headers: {
@@ -99,26 +100,21 @@ export default {
 
 // === Favicon ===
 
-async function serveIcon(path) {
-  // 1) ลอง path เดียวกันบน Blognone ก่อน
-  let icon = await fetchImage(`${ORIGIN}${path}`);
+// ไอคอนสำรองจากบริการ favicon ของ Google ใช้เมื่อดึงจาก Blognone ไม่ได้
+const FALLBACK_ICON = "https://www.google.com/s2/favicons?domain=www.blognone.com&sz=128";
+const BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MISS_TTL = 3600; // ถ้าหาไม่เจอ จำไว้ 1 ชั่วโมงก่อนลองใหม่
 
-  // 2) ถ้าไม่มี อ่าน <link rel="icon"> จากหน้าแรกของ Blognone
-  if (!icon) {
-    const wantApple = path.startsWith("/apple-touch-icon");
-    for (const href of await discoverIconUrls(wantApple)) {
-      icon = await fetchImage(href);
-      if (icon) break;
-    }
-  }
-
-  // 3) สุดท้ายใช้ /favicon.ico ของ Blognone
-  if (!icon && path !== "/favicon.ico") {
-    icon = await fetchImage(`${ORIGIN}/favicon.ico`);
-  }
+async function serveIcon(path, origin, ctx) {
+  const variant = path.startsWith("/apple-touch-icon") ? "apple" : "favicon";
+  const icon = await getIcon(variant, origin, ctx);
 
   if (!icon) {
-    return new Response("Not found", { status: 404 });
+    return new Response("Not found", {
+      status: 404,
+      headers: { "Cache-Control": `public, max-age=${MISS_TTL}` },
+    });
   }
 
   return new Response(icon.body, {
@@ -126,29 +122,134 @@ async function serveIcon(path) {
       "Content-Type": icon.type,
       "Cache-Control": `public, max-age=${ICON_TTL}, s-maxage=${ICON_TTL}`,
       "Access-Control-Allow-Origin": "*",
+      "X-Icon-Source": icon.source,
     },
   });
+}
+
+// หาไอคอนแล้ว cache ผลไว้ใน Cache API ของ Worker เอง (ทั้งเจอและไม่เจอ)
+async function getIcon(variant, origin, ctx) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const key = new Request(`${origin}/__icon/${variant}`);
+
+  if (cache) {
+    const hit = await cache.match(key);
+    if (hit) {
+      if (hit.headers.get("X-Icon-Miss")) return null;
+      return {
+        body: await hit.arrayBuffer(),
+        type: hit.headers.get("Content-Type"),
+        source: hit.headers.get("X-Icon-Source") || "",
+      };
+    }
+  }
+
+  const icon = await resolveIcon(variant);
+
+  if (cache) {
+    const stored = icon
+      ? new Response(icon.body, {
+          headers: {
+            "Content-Type": icon.type,
+            "X-Icon-Source": icon.source,
+            "Cache-Control": `public, max-age=${ICON_TTL}`,
+          },
+        })
+      : new Response("", {
+          headers: {
+            "X-Icon-Miss": "1",
+            "Cache-Control": `public, max-age=${MISS_TTL}`,
+          },
+        });
+    const put = cache.put(key, stored);
+    if (ctx && ctx.waitUntil) ctx.waitUntil(put);
+    else await put;
+  }
+
+  return icon;
+}
+
+async function resolveIcon(variant) {
+  const direct =
+    variant === "apple"
+      ? [
+          `${ORIGIN}/apple-touch-icon.png`,
+          `${ORIGIN}/apple-touch-icon-precomposed.png`,
+        ]
+      : [`${ORIGIN}/favicon.ico`];
+
+  const tried = new Set();
+  const tryList = async (list) => {
+    for (const href of list) {
+      if (tried.has(href)) continue;
+      tried.add(href);
+      const icon = await fetchImage(href);
+      if (icon) return icon;
+    }
+    return null;
+  };
+
+  // 1) path ตรงบน Blognone  2) <link rel="icon"> จากหน้าแรก
+  // 3) path อื่นที่พบบ่อย  4) บริการ favicon ของ Google
+  return (
+    (await tryList(direct)) ||
+    (await tryList(await discoverIconUrls(variant === "apple"))) ||
+    (await tryList([
+      `${ORIGIN}/favicon.ico`,
+      `${ORIGIN}/favicon.png`,
+      `${ORIGIN}/apple-touch-icon.png`,
+    ])) ||
+    (await tryList([FALLBACK_ICON]))
+  );
 }
 
 async function fetchImage(href) {
   try {
     const res = await fetch(href, {
-      headers: { "User-Agent": USER_AGENT },
+      headers: {
+        "User-Agent": BROWSER_UA,
+        Accept: "image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8",
+      },
+      redirect: "follow",
       cf: { cacheEverything: true, cacheTtl: ICON_TTL },
     });
     if (!res.ok) return null;
-    const type = (res.headers.get("Content-Type") || "").split(";")[0].trim();
-    if (!type.startsWith("image/")) return null;
-    return { body: await res.arrayBuffer(), type };
+    const body = await res.arrayBuffer();
+    if (body.byteLength === 0) return null;
+
+    // เชื่อไบต์ของไฟล์ก่อน เพราะบางเว็บส่ง Content-Type ของไอคอนผิด
+    const header = (res.headers.get("Content-Type") || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    const type =
+      sniffImageType(body) || (header.startsWith("image/") ? header : null);
+    if (!type) return null;
+    return { body, type, source: href };
   } catch {
     return null;
   }
 }
 
+function sniffImageType(buf) {
+  const b = new Uint8Array(buf.slice(0, 12));
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0 && b[1] === 0 && (b[2] === 1 || b[2] === 2) && b[3] === 0) return "image/x-icon";
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return "image/gif";
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return "image/webp";
+  const head = new TextDecoder().decode(buf.slice(0, 512)).trimStart().toLowerCase();
+  if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"))) {
+    return "image/svg+xml";
+  }
+  return null;
+}
+
 async function discoverIconUrls(wantApple) {
   try {
     const res = await fetch(`${ORIGIN}/`, {
-      headers: { "User-Agent": USER_AGENT },
+      headers: { "User-Agent": BROWSER_UA, Accept: "text/html" },
       cf: { cacheEverything: true, cacheTtl: ICON_TTL },
     });
     if (!res.ok) return [];
